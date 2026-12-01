@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SupplyFlow — Internal Procurement</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <style>
+    @media print { .no-print { display: none !important; } }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 antialiased">
+  <div id="app"></div>
+
+  <script>
+    // ==========================================
+    // НАСТРОЙКИ SUPABASE (Вставь свой Publishable key)
+    // ==========================================
+    const SUPABASE_URL = 'https://quwkipbhgdzsqijfqrlr.supabase.co';
+    const SUPABASE_ANON_KEY = 'sb_publishable_JeVkWcGDXkh_XrULBKyOfA_aBNhelnZ';
+
+    const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+
+    const state = {
+      user: null,
+      profile: null,
+      team: [],
+      tab: 'dashboard',
+      cases: [],
+      suppliers: [],
+      offers: [],
+      tasks: [],
+      activities: [],
+      selectedCaseId: null,
+      caseSubTab: 'overview',
+      selectedSupplierId: null,
+      search: '',
+      statusFilter: 'ALL',
+      caseReqs: [],
+      caseSuppliers: [],
+      caseFiles: [],
+      caseNotes: [],
+      caseReports: [],
+      supplierComms: [],
+      modal: null,
+      error: null,
+      loading: true
+    };
+
+    function esc(str) {
+      if (str === null || str === undefined) return '';
+      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    async function init() {
+      const { data: { session } } = await sb.auth.getSession();
+      if (!session) {
+        state.loading = false;
+        render();
+        return;
+      }
+      state.user = session.user;
+      await loadAll();
+    }
+
+    async function loadAll() {
+      state.loading = true;
+      render();
+      try {
+        const [prof, team, cases, supps, offers, tasks, acts] = await Promise.all([
+          sb.from('profiles').select('*').eq('id', state.user.id).single(),
+          sb.from('profiles').select('*'),
+          sb.from('cases').select('*, assignee:assigned_to(full_name)').eq('is_archived', false).order('created_at', { ascending: false }),
+          sb.from('suppliers').select('*').order('company_name'),
+          sb.from('offers').select('*, cases(case_code, title), suppliers(company_name, country)').order('created_at', { ascending: false }),
+          sb.from('tasks').select('*, cases(case_code, title), assignee:assigned_to(full_name)').order('deadline', { ascending: true }),
+          sb.from('activity_logs').select('*, performer:performed_by(full_name)').order('created_at', { ascending: false }).limit(25)
+        ]);
+        state.profile = prof.data;
+        state.team = team.data || [];
+        state.cases = cases.data || [];
+        state.suppliers = supps.data || [];
+        state.offers = offers.data || [];
+        state.tasks = tasks.data || [];
+        state.activities = acts.data || [];
+      } catch (e) {
+        state.error = e.message;
+      }
+      state.loading = false;
+      render();
+    }
+
+    async function loadCaseDetails(caseId) {
+      const [reqs, cSupps, files, notes, reps] = await Promise.all([
+        sb.from('case_requirements').select('*').eq('case_id', caseId).order('created_at'),
+        sb.from('case_suppliers').select('*, suppliers(*)').eq('case_id', caseId),
+        sb.from('files').select('*').eq('case_id', caseId).order('created_at', { ascending: false }),
+        sb.from('comments').select('*, author:created_by(full_name)').eq('case_id', caseId).order('created_at', { ascending: false }),
+        sb.from('reports').select('*, author:created_by(full_name)').eq('case_id', caseId).order('created_at', { ascending: false })
+      ]);
+      state.caseReqs = reqs.data || [];
+      state.caseSuppliers = cSupps.data || [];
+      state.caseFiles = files.data || [];
+      state.caseNotes = notes.data || [];
+      state.caseReports = reps.data || [];
+      render();
+    }
+
+    async function loadSupplierComms(supplierId) {
+      const { data } = await sb.from('communications').select('*, cases(case_code, title)').eq('supplier_id', supplierId).order('comm_date', { ascending: false });
+      state.supplierComms = data || [];
+      render();
+    }
+
+    async function logAct(desc, caseId = null, supplierId = null) {
+      if (!state.profile) return;
+      await sb.from('activity_logs').insert({
+        case_id: caseId,
+        supplier_id: supplierId,
+        action_type: 'UPDATE',
+        description: desc,
+        performed_by: state.profile.id
+      });
+    }
+
+    async function handleLogin(e) {
+      e.preventDefault();
+      const email = e.target.email.value;
+      const password = e.target.password.value;
+      state.error = null;
+      const { data, error } = await sb.auth.signInWithPassword({ email, password });
+      if (error) {
+        state.error = error.message;
+        render();
+        return;
+      }
+      state.user = data.user;
+      await loadAll();
+    }
+
+    async function logout() {
+      await sb.auth.signOut();
+      state.user = null;
+      state.profile = null;
+      render();
+    }
+
+    // --- FORM HANDLERS ---
+    async function submitCase(e) {
+      e.preventDefault();
+      const f = e.target;
+      const { data, error } = await sb.from('cases').insert({
+        title: f.title.value,
+        client_name: f.client_name.value,
+        product_category: f.product_category.value,
+        required_quantity: Number(f.required_quantity.value || 0),
+        target_price: Number(f.target_price.value || 0),
+        reference_price: Number(f.reference_price.value || 0),
+        currency: f.currency.value,
+        priority: f.priority.value,
+        deadline: f.deadline.value || null,
+        assigned_to: f.assigned_to.value || null,
+        description: f.description.value,
+        created_by: state.profile.id
+      }).select().single();
+      if (error) return alert(error.message);
+      await logAct(`Case created: ${data.title}`, data.id);
+      state.modal = null;
+      await loadAll();
+    }
+
+    async function updateCaseStatus(caseId, status) {
+      await sb.from('cases').update({ status, updated_at: new Date().toISOString() }).eq('id', caseId);
+      await logAct(`Status changed to ${status}`, caseId);
+      await loadAll();
+    }
+
+    async function submitSupplier(e) {
+      e.preventDefault();
+      const f = e.target;
+      const { data, error } = await sb.from('suppliers').insert({
+        company_name: f.company_name.value,
+        country: f.country.value,
+        city: f.city.value,
+        contact_person: f.contact_person.value,
+        email: f.email.value,
+        wechat: f.wechat.value,
+        whatsapp: f.whatsapp.value,
+        alibaba_url: f.alibaba_url.value,
+        made_in_china_url: f.made_in_china_url.value,
+        url_1688: f.url_1688.value,
+        supplier_type: f.supplier_type.value,
+        verification_status: f.verification_status.value,
+        reliability_rating: Number(f.reliability_rating.value || 3),
+        notes: f.notes.value
+      }).select().single();
+      if (error) return alert(error.message);
+      await logAct(`Supplier added: ${data.company_name}`, null, data.id);
+      state.modal = null;
+      await loadAll();
+    }
+
+    async function submitOffer(e) {
+      e.preventDefault();
+      const f = e.target;
+      const unitPrice = Number(f.unit_price.value);
+      const qty = Number(f.quantity.value);
+      const ship = Number(f.shipping_cost.value || 0);
+      const caseId = f.case_id.value;
+      const supplierId = f.supplier_id.value;
+
+      const { error } = await sb.from('offers').insert({
+        case_id: caseId,
+        supplier_id: supplierId,
+        product_name: f.product_name.value,
+        exact_model: f.exact_model.value,
+        part_number: f.part_number.value,
+        unit_price: unitPrice,
+        currency: f.currency.value,
+        quantity: qty,
+        moq: Number(f.moq.value || 1),
+        shipping_cost: ship,
+        total_price: unitPrice * qty + ship,
+        incoterms: f.incoterms.value,
+        lead_time: f.lead_time.value,
+        warranty: f.warranty.value,
+        created_by: state.profile.id
+      });
+      if (error) return alert(error.message);
+      await sb.from('case_suppliers').upsert({ case_id: caseId, supplier_id: supplierId, status: 'Quoted' }, { onConflict: 'case_id,supplier_id' });
+      await logAct(`Offer added (${f.currency.value} ${unitPrice})`, caseId, supplierId);
+      state.modal = null;
+      await loadAll();
+      if (state.selectedCaseId === caseId) await loadCaseDetails(caseId);
+    }
+
+    async function submitTask(e) {
+      e.preventDefault();
+      const f = e.target;
+      const caseId = f.case_id.value || null;
+      const { error } = await sb.from('tasks').insert({
+        title: f.title.value,
+        case_id: caseId,
+        assigned_to: f.assigned_to.value || null,
+        priority: f.priority.value,
+        deadline: f.deadline.value || null,
+        created_by: state.profile.id
+      });
+      if (error) return alert(error.message);
+      await logAct(`Task created: ${f.title.value}`, caseId);
+      state.modal = null;
+      await loadAll();
+    }
+
+    async function toggleTask(id, currentStatus, title, caseId) {
+      const next = currentStatus === 'Completed' ? 'To Do' : 'Completed';
+      await sb.from('tasks').update({ status: next }).eq('id', id);
+      if (next === 'Completed') await logAct(`Task completed: ${title}`, caseId || null);
+      await loadAll();
+    }
+
+    async function uploadFile(input) {
+      const file = input.files[0];
+      if (!file || !state.selectedCaseId) return;
+      const ext = file.name.split('.').pop();
+      const path = `${state.selectedCaseId}/${Date.now()}.${ext}`;
+      const { error } = await sb.storage.from('supplyflow-files').upload(path, file);
+      if (error) return alert(error.message);
+      await sb.from('files').insert({
+        storage_path: path,
+        original_filename: file.name,
+        mime_type: file.type,
+        file_size: file.size,
+        category: 'Document',
+        case_id: state.selectedCaseId,
+        uploaded_by: state.profile.id
+      });
+      await logAct(`File uploaded: ${file.name}`, state.selectedCaseId);
+      await loadCaseDetails(state.selectedCaseId);
+    }
+
+    async function downloadFile(path, name) {
+      const { data, error } = await sb.storage.from('supplyflow-files').createSignedUrl(path, 60);
+      if (error) return alert(error.message);
+      const a = document.createElement('a');
+      a.href = data.signedUrl;
+      a.download = name;
+      a.target = '_blank';
+      a.click();
+    }
+
+    async function submitComm(e) {
+      e.preventDefault();
+      const f = e.target;
+      await sb.from('communications').insert({
+        supplier_id: state.selectedSupplierId,
+        channel: f.channel.value,
+        contact_person: f.contact_person.value,
+        summary: f.summary.value,
+        original_message: f.original_message.value,
+        translation: f.translation.value,
+        created_by: state.profile.id
+      });
+      state.modal = null;
+      await loadSupplierComms(state.selectedSupplierId);
+    }
+
+    async function submitReport(e) {
+      e.preventDefault();
+      const f = e.target;
+      await sb.from('reports').insert({
+        case_id: state.selectedCaseId,
+        suppliers_found: Number(f.suppliers_found.value || 0),
+        suppliers_contacted: Number(f.suppliers_contacted.value || 0),
+        responses_received: Number(f.responses_received.value || 0),
+        offers_received: Number(f.offers_received.value || 0),
+        best_price_summary: f.best_price_summary.value,
+        avg_price_summary: f.avg_price_summary.value,
+        current_progress: f.current_progress.value,
+        outstanding_questions: f.outstanding_questions.value,
+        next_steps: f.next_steps.value,
+        created_by: state.profile.id
+      });
+      await logAct('Progress report submitted', state.selectedCaseId);
+      state.modal = null;
+      await loadCaseDetails(state.selectedCaseId);
+    }
+
+    function render() {
+      const root = document.getElementById('app');
+
+      if (state.loading) {
+        root.innerHTML = `<div class="min-h-screen flex items-center justify-center text-sm text-slate-500">Loading SupplyFlow...</div>`;
+        return;
+      }
+
+      if (!state.user) {
+        root.innerHTML = `
+          <div class="min-h-screen flex items-center justify-center bg-slate-900 px-4">
+            <div class="w-full max-w-sm bg-white rounded-xl shadow-lg p-6 space-y-5">
+              <div>
+                <div class="text-xs font-bold uppercase tracking-wider text-blue-900">SupplyFlow</div>
+                <h1 class="text-xl font-bold text-slate-900 mt-1">Internal Workspace</h1>
+                <p class="text-xs text-slate-500">Authorized personnel only</p>
+              </div>
+              <form onsubmit="handleLogin(event)" class="space-y-4">
+                <div>
+                  <label class="block text-xs font-medium text-slate-700 mb-1">Email</label>
+                  <input name="email" type="email" required class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm" />
+                </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-700 mb-1">Password</label>
+                  <input name="password" type="password" required class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm" />
+                </div>
+                ${state.error ? `<div class="text-xs text-red-600 bg-red-50 p-2 rounded">${esc(state.error)}</div>` : ''}
+                <button class="w-full py-2.5 bg-blue-950 text-white text-sm font-semibold rounded-lg">Sign In</button>
+              </form>
+            </div>
+          </div>`;
+        return;
+      }
+
+      const activeCase = state.cases.find(c => c.id === state.selectedCaseId);
+      const activeSupp = state.suppliers.find(s => s.id === state.selectedSupplierId);
+      const isManager = state.profile?.role === 'manager';
+
+      let content = '';
+
+      if (state.tab === 'dashboard') {
+        const activeCount = state.cases.filter(c => !['Completed', 'Cancelled'].includes(c.status)).length;
+        const doneCount = state.cases.filter(c => c.status === 'Completed').length;
+        const waitCount = state.cases.filter(c => c.status === 'Waiting for Responses').length;
+        const openTasks = state.tasks.filter(t => t.status !== 'Completed');
+
+        content = `
+          <div class="space-y-6">
+            <div class="flex flex-wrap gap-2">
+              ${isManager ? `<button onclick="state.modal='case';render()" class="px-3.5 py-2 bg-blue-950 text-white text-xs font-semibold rounded-lg">+ Create Case</button>` : ''}
+              <button onclick="state.modal='supplier';render()" class="px-3.5 py-2 bg-white border border-slate-300 text-xs font-semibold rounded-lg">+ Add Supplier</button>
+              <button onclick="state.modal='offer';render()" class="px-3.5 py-2 bg-white border border-slate-300 text-xs font-semibold rounded-lg">+ Add Offer</button>
+              <button onclick="state.modal='task';render()" class="px-3.5 py-2 bg-white border border-slate-300 text-xs font-semibold rounded-lg">+ Create Task</button>
+            </div>
+
+            <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              ${[
+                ['Active Cases', activeCount],
+                ['Total Suppliers', state.suppliers.length],
+                ['Total Offers', state.offers.length],
+                ['Pending Responses', waitCount],
+                ['Completed Cases', doneCount]
+              ].map(([l, v]) => `
+                <div class="bg-white p-4 rounded-xl border border-slate-200">
+                  <div class="text-xs text-slate-500">${l}</div>
+                  <div class="text-2xl font-bold mt-1">${v}</div>
+                </div>
+              `).join('')}
+            </div>
+
+            <div class="grid md:grid-cols-2 gap-6">
+              <div class="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+                <h2 class="text-sm font-bold">Open Tasks & Deadlines</h2>
+                ${openTasks.length ? openTasks.slice(0, 8).map(t => `
+                  <div class="flex items-center justify-between p-2.5 bg-slate-50 rounded-lg border border-slate-100 text-xs">
+                    <div>
+                      <div class="font-semibold">${esc(t.title)}</div>
+                      <div class="text-slate-500">${t.cases ? `#${t.cases.case_code} ${esc(t.cases.title)}` : 'General'} • Due: ${t.deadline || 'None'}</div>
+                    </div>
+                    <button onclick="toggleTask('${t.id}','${t.status}','${esc(t.title)}','${t.case_id || ''}')" class="px-2.5 py-1 bg-white border rounded font-medium">Done</button>
+                  </div>
+                `).join('') : '<p class="text-xs text-slate-400">No open tasks.</p>'}
+              </div>
+
+              <div class="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+                <h2 class="text-sm font-bold">Recent Activity</h2>
+                <div class="space-y-2 max-h-80 overflow-y-auto">
+                  ${state.activities.map(a => `
+                    <div class="text-xs border-b border-slate-100 pb-2">
+                      <div class="font-medium">${esc(a.description)}</div>
+                      <div class="text-slate-400">${esc(a.performer?.full_name || 'User')} • ${new Date(a.created_at).toLocaleString()}</div>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            </div>
+          </div>`;
+      }
+
+      if (state.tab === 'cases' && !activeCase) {
+        const filtered = state.cases
+          .filter(c => state.statusFilter === 'ALL' || c.status === state.statusFilter)
+          .filter(c => `${c.title} ${c.client_name} ${c.product_category}`.toLowerCase().includes(state.search.toLowerCase()));
+
+        content = `
+          <div class="space-y-4">
+            <div class="flex flex-col sm:flex-row gap-2">
+              <input oninput="state.search=this.value;render()" value="${esc(state.search)}" placeholder="Search cases..." class="flex-1 px-3 py-2 bg-white border rounded-lg text-sm" />
+              <select onchange="state.statusFilter=this.value;render()" class="px-3 py-2 bg-white border rounded-lg text-sm">
+                <option value="ALL">All Statuses</option>
+                ${['New','Researching','Contacting Suppliers','Waiting for Responses','Offers Received','Negotiation','Completed','Cancelled'].map(s => `<option ${state.statusFilter===s?'selected':''}>${s}</option>`).join('')}
+              </select>
+              ${isManager ? `<button onclick="state.modal='case';render()" class="px-4 py-2 bg-blue-950 text-white text-sm font-medium rounded-lg">+ New Case</button>` : ''}
+            </div>
+            <div class="space-y-3">
+              ${filtered.map(c => `
+                <div onclick="state.selectedCaseId='${c.id}';state.caseSubTab='overview';loadCaseDetails('${c.id}')" class="bg-white p-4 rounded-xl border border-slate-200 cursor-pointer hover:border-blue-900">
+                  <div class="flex justify-between items-center gap-2">
+                    <div class="font-bold text-slate-900"><span class="text-blue-900 mr-1">#${c.case_code}</span> ${esc(c.title)}</div>
+                    <span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-blue-50 text-blue-900">${esc(c.status)}</span>
+                  </div>
+                  <div class="text-xs text-slate-500 mt-1">Client: ${esc(c.client_name)} • Qty: ${c.required_quantity || '-'} • Target: ${c.currency} ${c.target_price || '-'} • Due: ${c.deadline || 'None'}</div>
+                </div>
+              `).join('')}
+            </div>
+          </div>`;
+      }
+
+      if (state.tab === 'cases' && activeCase) {
+        const cOffers = state.offers.filter(o => o.case_id === activeCase.id);
+        let subHtml = '';
+
+        if (state.caseSubTab === 'overview') {
+          subHtml = `
+            <div class="grid sm:grid-cols-2 gap-4 text-sm pt-2">
+              <div><span class="text-xs text-slate-500 block">Category</span>${esc(activeCase.product_category || '-')}</div>
+              <div><span class="text-xs text-slate-500 block">Required Quantity</span>${activeCase.required_quantity || '-'}</div>
+              <div><span class="text-xs text-slate-500 block">Target Price</span>${activeCase.currency} ${activeCase.target_price || '-'}</div>
+              <div><span class="text-xs text-slate-500 block">Reference Price</span>${activeCase.currency} ${activeCase.reference_price || '-'}</div>
+              <div><span class="text-xs text-slate-500 block">Priority & Deadline</span>${activeCase.priority} • ${activeCase.deadline || 'None'}</div>
+              <div class="sm:col-span-2"><span class="text-xs text-slate-500 block">Description</span><p class="mt-1 whitespace-pre-wrap">${esc(activeCase.description || '-')}</p></div>
+            </div>`;
+        } else if (state.caseSubTab === 'requirements') {
+          subHtml = `
+            <div class="space-y-3 pt-2">
+              <form onsubmit="event.preventDefault();sb.from('case_requirements').insert({case_id:'${activeCase.id}',spec_name:this.n.value,spec_value:this.v.value}).then(()=>loadCaseDetails('${activeCase.id}'))" class="flex flex-col sm:flex-row gap-2">
+                <input name="n" required placeholder="Parameter" class="px-3 py-1.5 border rounded text-xs flex-1" />
+                <input name="v" required placeholder="Value" class="px-3 py-1.5 border rounded text-xs flex-1" />
+                <button class="px-3 py-1.5 bg-blue-950 text-white text-xs font-semibold rounded">Add</button>
+              </form>
+              <div class="divide-y border rounded-lg">
+                ${state.caseReqs.map(r => `<div class="p-2.5 flex justify-between text-xs"><b>${esc(r.spec_name)}</b><span>${esc(r.spec_value)}</span></div>`).join('') || '<div class="p-3 text-xs text-slate-400">Empty</div>'}
+              </div>
+            </div>`;
+        } else if (state.caseSubTab === 'suppliers') {
+          subHtml = `
+            <div class="space-y-3 pt-2">
+              <form onsubmit="event.preventDefault();if(!this.s.value)return;sb.from('case_suppliers').upsert({case_id:'${activeCase.id}',supplier_id:this.s.value},{onConflict:'case_id,supplier_id'}).then(()=>loadCaseDetails('${activeCase.id}'))" class="flex gap-2">
+                <select name="s" class="flex-1 px-3 py-1.5 border rounded text-xs">
+                  <option value="">Link existing supplier...</option>
+                  ${state.suppliers.map(s => `<option value="${s.id}">${esc(s.company_name)} (${esc(s.country)})</option>`).join('')}
+                </select>
+                <button class="px-3 py-1.5 bg-blue-950 text-white text-xs font-semibold rounded">Link</button>
+              </form>
+              ${state.caseSuppliers.map(cs => `
+                <div class="p-3 border rounded-lg flex justify-between items-center text-xs">
+                  <div><b>${esc(cs.suppliers?.company_name)}</b><div class="text-slate-500">${esc(cs.suppliers?.country)} • ${esc(cs.suppliers?.verification_status)}</div></div>
+                  <button onclick="state.tab='suppliers';state.selectedSupplierId='${cs.supplier_id}';loadSupplierComms('${cs.supplier_id}')" class="text-blue-900 font-semibold underline">Profile</button>
+                </div>
+              `).join('')}
+            </div>`;
+        } else if (state.caseSubTab === 'offers') {
+          subHtml = `
+            <div class="space-y-3 pt-2">
+              <button onclick="state.modal='offer';render()" class="px-3 py-1.5 bg-blue-950 text-white text-xs font-semibold rounded">+ Add Offer</button>
+              <div class="overflow-x-auto border rounded-lg">
+                <table class="min-w-full divide-y text-xs">
+                  <thead class="bg-slate-900 text-white">
+                    <tr><th class="p-2 text-left">Supplier</th><th class="p-2 text-left">Product</th><th class="p-2 text-right">Unit</th><th class="p-2 text-right">Qty</th><th class="p-2 text-right">Total</th><th class="p-2 text-left">Terms</th></tr>
+                  </thead>
+                  <tbody class="divide-y">
+                    ${cOffers.map(o => `
+                      <tr>
+                        <td class="p-2 font-semibold">${esc(o.suppliers?.company_name)}</td>
+                        <td class="p-2">${esc(o.product_name)}</td>
+                        <td class="p-2 text-right font-mono font-bold text-blue-950">${o.currency} ${o.unit_price}</td>
+                        <td class="p-2 text-right">${o.quantity}</td>
+                        <td class="p-2 text-right font-mono font-bold">${o.currency} ${o.total_price}</td>
+                        <td class="p-2">${esc(o.incoterms || '-')} • ${esc(o.lead_time || '-')}</td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            </div>`;
+        } else if (state.caseSubTab === 'files') {
+          subHtml = `
+            <div class="space-y-3 pt-2">
+              <label class="inline-block px-3 py-2 bg-blue-950 text-white text-xs font-semibold rounded cursor-pointer">
+                Upload File
+                <input type="file" onchange="uploadFile(this)" class="hidden" />
+              </label>
+              <div class="divide-y border rounded-lg">
+                ${state.caseFiles.map(f => `
+                  <div class="p-2.5 flex justify-between items-center text-xs">
+                    <span>${esc(f.original_filename)}</span>
+                    <button onclick="downloadFile('${f.storage_path}','${esc(f.original_filename)}')" class="text-blue-900 font-semibold">Download</button>
+                  </div>
+                `).join('') || '<div class="p-3 text-xs text-slate-400">No files</div>'}
+              </div>
+            </div>`;
+        } else if (state.caseSubTab === 'activity') {
+          subHtml = `<div class="space-y-2 pt-2">${state.activities.filter(a => a.case_id === activeCase.id).map(a => `<div class="text-xs border-b pb-1.5"><b>${esc(a.description)}</b> <span class="text-slate-400">${new Date(a.created_at).toLocaleString()}</span></div>`).join('')}</div>`;
+        } else if (state.caseSubTab === 'notes') {
+          subHtml = `
+            <div class="space-y-3 pt-2">
+              <form onsubmit="event.preventDefault();sb.from('comments').insert({case_id:'${activeCase.id}',content:this.c.value,created_by:state.profile.id}).then(()=>{this.reset();loadCaseDetails('${activeCase.id}')})" class="flex gap-2">
+                <input name="c" required placeholder="Internal note..." class="flex-1 px-3 py-1.5 border rounded text-xs" />
+                <button class="px-3 py-1.5 bg-blue-950 text-white text-xs font-semibold rounded">Post</button>
+              </form>
+              ${state.caseNotes.map(n => `<div class="p-2.5 bg-slate-50 rounded text-xs"><b>${esc(n.author?.full_name)}</b>: ${esc(n.content)}</div>`).join('')}
+            </div>`;
+        } else if (state.caseSubTab === 'reports') {
+          subHtml = `
+            <div class="space-y-3 pt-2">
+              <div class="flex gap-2 no-print">
+                <button onclick="state.modal='report';render()" class="px-3 py-1.5 bg-blue-950 text-white text-xs font-semibold rounded">+ New Report</button>
+                <button onclick="window.print()" class="px-3 py-1.5 border text-xs font-semibold rounded">Print</button>
+              </div>
+              ${state.caseReports.map(r => `
+                <div class="p-3 border rounded-lg bg-slate-50 text-xs space-y-1">
+                  <div class="font-bold">Report (${new Date(r.created_at).toLocaleDateString()})</div>
+                  <div>Found: ${r.suppliers_found} | Contacted: ${r.suppliers_contacted} | Responses: ${r.responses_received} | Offers: ${r.offers_received}</div>
+                  <div><b>Progress:</b> ${esc(r.current_progress)}</div>
+                  <div><b>Next:</b> ${esc(r.next_steps || '-')}</div>
+                </div>
+              `).join('')}
+            </div>`;
+        }
+
+        content = `
+          <div class="space-y-4">
+            <button onclick="state.selectedCaseId=null;render()" class="text-xs font-semibold text-blue-900 no-print">← Back to Cases</button>
+            <div class="bg-white p-4 rounded-xl border border-slate-200 space-y-3">
+              <div class="flex flex-wrap justify-between items-start gap-2">
+                <div>
+                  <div class="text-xs font-bold text-blue-900">CASE #${activeCase.case_code}</div>
+                  <h1 class="text-lg font-bold">${esc(activeCase.title)}</h1>
+                  <div class="text-xs text-slate-500">Client: ${esc(activeCase.client_name)}</div>
+                </div>
+                <select onchange="updateCaseStatus('${activeCase.id}', this.value)" class="px-3 py-1.5 border rounded-lg text-xs font-semibold bg-slate-50 no-print">
+                  ${['New','Researching','Contacting Suppliers','Waiting for Responses','Offers Received','Negotiation','Completed','Cancelled'].map(s => `<option ${activeCase.status===s?'selected':''}>${s}</option>`).join('')}
+                </select>
+              </div>
+              <div class="flex gap-1 overflow-x-auto pb-1 border-b no-print">
+                ${['overview','requirements','suppliers','offers','files','activity','notes','reports'].map(sub => `
+                  <button onclick="state.caseSubTab='${sub}';render()" class="px-2.5 py-1 rounded-t text-xs font-semibold uppercase ${state.caseSubTab===sub?'bg-blue-950 text-white':'text-slate-600'}">${sub}</button>
+                `).join('')}
+              </div>
+              ${subHtml}
+            </div>
+          </div>`;
+      }
+
+      if (state.tab === 'suppliers' && !activeSupp) {
+        const filtered = state.suppliers.filter(s => `${s.company_name} ${s.country}`.toLowerCase().includes(state.search.toLowerCase()));
+        content = `
+          <div class="space-y-4">
+            <div class="flex gap-2">
+              <input oninput="state.search=this.value;render()" value="${esc(state.search)}" placeholder="Search suppliers..." class="flex-1 px-3 py-2 bg-white border rounded-lg text-sm" />
+              <button onclick="state.modal='supplier';render()" class="px-4 py-2 bg-blue-950 text-white text-sm font-medium rounded-lg">+ Supplier</button>
+            </div>
+            <div class="space-y-3">
+              ${filtered.map(s => `
+                <div onclick="state.selectedSupplierId='${s.id}';loadSupplierComms('${s.id}')" class="bg-white p-4 rounded-xl border border-slate-200 cursor-pointer">
+                  <div class="flex justify-between"><b>#${s.supplier_code} ${esc(s.company_name)}</b><span class="text-xs bg-slate-100 px-2 py-0.5 rounded">${esc(s.verification_status)}</span></div>
+                  <div class="text-xs text-slate-500 mt-1">${esc(s.country || 'N/A')} • ${esc(s.supplier_type)}</div>
+                </div>
+              `).join('')}
+            </div>
+          </div>`;
+      }
+
+      if (state.tab === 'suppliers' && activeSupp) {
+        content = `
+          <div class="space-y-4">
+            <button onclick="state.selectedSupplierId=null;render()" class="text-xs font-semibold text-blue-900">← Back to Suppliers</button>
+            <div class="bg-white p-4 rounded-xl border space-y-3">
+              <h1 class="text-lg font-bold">${esc(activeSupp.company_name)}</h1>
+              <div class="grid sm:grid-cols-3 gap-2 text-xs bg-slate-50 p-3 rounded">
+                <div>Email: <b>${esc(activeSupp.email || '-')}</b></div>
+                <div>WeChat: <b>${esc(activeSupp.wechat || '-')}</b></div>
+                <div>WhatsApp: <b>${esc(activeSupp.whatsapp || '-')}</b></div>
+              </div>
+              <div class="flex justify-between items-center pt-2">
+                <h2 class="text-sm font-bold">Communication History</h2>
+                <button onclick="state.modal='comm';render()" class="px-3 py-1.5 bg-blue-950 text-white text-xs font-semibold rounded">+ Log Chat</button>
+              </div>
+              ${state.supplierComms.map(cm => `
+                <div class="p-3 border rounded text-xs space-y-1">
+                  <div class="font-bold">[${esc(cm.channel)}] ${esc(cm.summary)}</div>
+                  ${cm.original_message ? `<div class="bg-slate-50 p-2 rounded">Orig: ${esc(cm.original_message)}</div>` : ''}
+                  ${cm.translation ? `<div class="bg-blue-50 p-2 rounded">Trans: ${esc(cm.translation)}</div>` : ''}
+                </div>
+              `).join('') || '<p class="text-xs text-slate-400">No messages logged.</p>'}
+            </div>
+          </div>`;
+      }
+
+      if (state.tab === 'offers') {
+        content = `
+          <div class="space-y-4">
+            <div class="flex justify-between items-center"><h1 class="text-base font-bold">All Offers (${state.offers.length})</h1><button onclick="state.modal='offer';render()" class="px-3 py-2 bg-blue-950 text-white text-xs font-semibold rounded-lg">+ Add Offer</button></div>
+            <div class="bg-white border rounded-xl overflow-x-auto">
+              <table class="min-w-full divide-y text-xs">
+                <thead class="bg-slate-900 text-white"><tr><th class="p-2 text-left">Case</th><th class="p-2 text-left">Supplier</th><th class="p-2 text-left">Product</th><th class="p-2 text-right">Unit</th><th class="p-2 text-right">Total</th></tr></thead>
+                <tbody class="divide-y">${state.offers.map(o => `<tr><td class="p-2">#${o.cases?.case_code}</td><td class="p-2">${esc(o.suppliers?.company_name)}</td><td class="p-2">${esc(o.product_name)}</td><td class="p-2 text-right font-mono font-bold">${o.currency} ${o.unit_price}</td><td class="p-2 text-right font-mono">${o.currency} ${o.total_price}</td></tr>`).join('')}</tbody>
+              </table>
+            </div>
+          </div>`;
+      }
+
+      if (state.tab === 'tasks') {
+        content = `
+          <div class="space-y-4">
+            <div class="flex justify-between items-center"><h1 class="text-base font-bold">Tasks</h1><button onclick="state.modal='task';render()" class="px-3 py-2 bg-blue-950 text-white text-xs font-semibold rounded-lg">+ Task</button></div>
+            ${state.tasks.map(t => `
+              <div class="bg-white p-3.5 rounded-xl border flex justify-between items-center">
+                <div><div class="text-sm font-semibold ${t.status==='Completed'?'line-through text-slate-400':''}">${esc(t.title)}</div><div class="text-xs text-slate-500">Due: ${t.deadline || 'None'}</div></div>
+                <button onclick="toggleTask('${t.id}','${t.status}','${esc(t.title)}','${t.case_id || ''}')" class="px-3 py-1 text-xs border rounded">${t.status==='Completed'?'Reopen':'Done'}</button>
+              </div>
+            `).join('')}
+          </div>`;
+      }
+
+      // MODALS
+      let modalHtml = '';
+      if (state.modal) {
+        let form = '';
+        if (state.modal === 'case') {
+          form = `<form onsubmit="submitCase(event)" class="space-y-2.5 text-xs">
+            <input name="title" required placeholder="Case Title *" class="w-full p-2 border rounded" />
+            <input name="client_name" required placeholder="Client Name *" class="w-full p-2 border rounded" />
+            <input name="product_category" placeholder="Category" class="w-full p-2 border rounded" />
+            <div class="grid grid-cols-2 gap-2"><input name="required_quantity" type="number" placeholder="Qty" class="p-2 border rounded" /><select name="currency" class="p-2 border rounded"><option>USD</option><option>CNY</option><option>EUR</option></select></div>
+            <div class="grid grid-cols-2 gap-2"><input name="target_price" type="number" step="0.01" placeholder="Target Price" class="p-2 border rounded" /><input name="reference_price" type="number" step="0.01" placeholder="Ref Price" class="p-2 border rounded" /></div>
+            <div class="grid grid-cols-2 gap-2"><select name="priority" class="p-2 border rounded"><option>Medium</option><option>High</option><option>Urgent</option></select><input name="deadline" type="date" class="p-2 border rounded" /></div>
+            <select name="assigned_to" class="w-full p-2 border rounded"><option value="">Assign to...</option>${state.team.map(u => `<option value="${u.id}">${esc(u.full_name)}</option>`).join('')}</select>
+            <textarea name="description" rows="2" placeholder="Description" class="w-full p-2 border rounded"></textarea>
+            <button class="w-full py-2.5 bg-blue-950 text-white font-semibold rounded">Create Case</button>
+          </form>`;
+        } else if (state.modal === 'supplier') {
+          form = `<form onsubmit="submitSupplier(event)" class="space-y-2 text-xs">
+            <input name="company_name" required placeholder="Company Name *" class="w-full p-2 border rounded" />
+            <div class="grid grid-cols-2 gap-2"><input name="country" placeholder="Country" class="p-2 border rounded" /><input name="city" placeholder="City" class="p-2 border rounded" /></div>
+            <input name="contact_person" placeholder="Contact Person" class="w-full p-2 border rounded" />
+            <div class="grid grid-cols-3 gap-2"><input name="email" placeholder="Email" class="p-2 border rounded" /><input name="wechat" placeholder="WeChat" class="p-2 border rounded" /><input name="whatsapp" placeholder="WhatsApp" class="p-2 border rounded" /></div>
+            <input name="alibaba_url" placeholder="Alibaba URL" class="w-full p-2 border rounded" />
+            <input name="made_in_china_url" placeholder="Made-in-China URL" class="w-full p-2 border rounded" />
+            <input name="url_1688" placeholder="1688 URL" class="w-full p-2 border rounded" />
+            <div class="grid grid-cols-2 gap-2"><select name="supplier_type" class="p-2 border rounded"><option>Manufacturer</option><option>Trading Company</option><option>Distributor</option></select><select name="verification_status" class="p-2 border rounded"><option>Unknown</option><option>Contacted</option><option>Verified</option></select></div>
+            <input name="reliability_rating" type="number" min="1" max="5" value="3" class="w-full p-2 border rounded" />
+            <textarea name="notes" rows="2" placeholder="Notes" class="w-full p-2 border rounded"></textarea>
+            <button class="w-full py-2.5 bg-blue-950 text-white font-semibold rounded">Save Supplier</button>
+          </form>`;
+        } else if (state.modal === 'offer') {
+          form = `<form onsubmit="submitOffer(event)" class="space-y-2 text-xs">
+            <select name="case_id" required class="w-full p-2 border rounded"><option value="">Select Case *</option>${state.cases.map(c => `<option value="${c.id}" ${state.selectedCaseId===c.id?'selected':''}>#${c.case_code} ${esc(c.title)}</option>`).join('')}</select>
+            <select name="supplier_id" required class="w-full p-2 border rounded"><option value="">Select Supplier *</option>${state.suppliers.map(s => `<option value="${s.id}">${esc(s.company_name)}</option>`).join('')}</select>
+            <input name="product_name" required placeholder="Product Name *" class="w-full p-2 border rounded" />
+            <div class="grid grid-cols-2 gap-2"><input name="exact_model" placeholder="Model" class="p-2 border rounded" /><input name="part_number" placeholder="Part Number" class="p-2 border rounded" /></div>
+            <div class="grid grid-cols-3 gap-2"><input name="unit_price" type="number" step="0.0001" required placeholder="Unit Price *" class="p-2 border rounded" /><select name="currency" class="p-2 border rounded"><option>USD</option><option>CNY</option><option>EUR</option></select><input name="quantity" type="number" required placeholder="Qty *" class="p-2 border rounded" /></div>
+            <div class="grid grid-cols-3 gap-2"><input name="moq" type="number" placeholder="MOQ" class="p-2 border rounded" /><input name="shipping_cost" type="number" step="0.01" placeholder="Shipping" class="p-2 border rounded" /><input name="incoterms" placeholder="Incoterms" class="p-2 border rounded" /></div>
+            <div class="grid grid-cols-2 gap-2"><input name="lead_time" placeholder="Lead Time" class="p-2 border rounded" /><input name="warranty" placeholder="Warranty" class="p-2 border rounded" /></div>
+            <button class="w-full py-2.5 bg-blue-950 text-white font-semibold rounded">Save Offer</button>
+          </form>`;
+        } else if (state.modal === 'task') {
+          form = `<form onsubmit="submitTask(event)" class="space-y-2.5 text-xs">
+            <input name="title" required placeholder="Task Title *" class="w-full p-2 border rounded" />
+            <select name="case_id" class="w-full p-2 border rounded"><option value="">Related Case (optional)</option>${state.cases.map(c => `<option value="${c.id}">#${c.case_code} ${esc(c.title)}</option>`).join('')}</select>
+            <select name="assigned_to" class="w-full p-2 border rounded"><option value="">Assign To...</option>${state.team.map(u => `<option value="${u.id}">${esc(u.full_name)}</option>`).join('')}</select>
+            <div class="grid grid-cols-2 gap-2"><select name="priority" class="p-2 border rounded"><option>Medium</option><option>High</option><option>Urgent</option></select><input name="deadline" type="date" class="p-2 border rounded" /></div>
+            <button class="w-full py-2.5 bg-blue-950 text-white font-semibold rounded">Create Task</button>
+          </form>`;
+        } else if (state.modal === 'comm') {
+          form = `<form onsubmit="submitComm(event)" class="space-y-2.5 text-xs">
+            <select name="channel" class="w-full p-2 border rounded"><option>WeChat</option><option>Alibaba</option><option>WhatsApp</option><option>Email</option><option>Phone</option></select>
+            <input name="contact_person" placeholder="Contact Person" class="w-full p-2 border rounded" />
+            <input name="summary" required placeholder="Summary *" class="w-full p-2 border rounded" />
+            <textarea name="original_message" rows="2" placeholder="Original Message" class="w-full p-2 border rounded"></textarea>
+            <textarea name="translation" rows="2" placeholder="Translation" class="w-full p-2 border rounded"></textarea>
+            <button class="w-full py-2.5 bg-blue-950 text-white font-semibold rounded">Save</button>
+          </form>`;
+        } else if (state.modal === 'report') {
+          form = `<form onsubmit="submitReport(event)" class="space-y-2 text-xs">
+            <div class="grid grid-cols-2 gap-2">
+              <input name="suppliers_found" type="number" placeholder="Found" class="p-2 border rounded" />
+              <input name="suppliers_contacted" type="number" placeholder="Contacted" class="p-2 border rounded" />
+              <input name="responses_received" type="number" placeholder="Responses" class="p-2 border rounded" />
+              <input name="offers_received" type="number" placeholder="Offers" class="p-2 border rounded" />
+            </div>
+            <input name="best_price_summary" placeholder="Best Quotation" class="w-full p-2 border rounded" />
+            <input name="avg_price_summary" placeholder="Average Price" class="w-full p-2 border rounded" />
+            <textarea name="current_progress" required rows="2" placeholder="Current Progress *" class="w-full p-2 border rounded"></textarea>
+            <textarea name="outstanding_questions" rows="2" placeholder="Questions" class="w-full p-2 border rounded"></textarea>
+            <textarea name="next_steps" rows="2" placeholder="Next Steps" class="w-full p-2 border rounded"></textarea>
+            <button class="w-full py-2.5 bg-blue-950 text-white font-semibold rounded">Submit Report</button>
+          </form>`;
+        }
+
+        modalHtml = `
+          <div class="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50">
+            <div class="bg-white rounded-xl max-w-md w-full p-5 max-h-[90vh] overflow-y-auto space-y-3">
+              <div class="flex justify-between items-center border-b pb-2"><b class="text-xs uppercase">New ${state.modal}</b><button onclick="state.modal=null;render()" class="text-xs text-slate-500">Close</button></div>
+              ${form}
+            </div>
+          </div>`;
+      }
+
+      root.innerHTML = `
+        <div class="min-h-screen flex flex-col md:flex-row pb-16 md:pb-0">
+          <aside class="hidden md:flex md:w-60 md:flex-col bg-slate-900 text-white p-4 justify-between no-print">
+            <div>
+              <div class="pb-3 border-b border-slate-800">
+                <div class="text-lg font-bold">SupplyFlow</div>
+                <div class="text-xs text-slate-400">${esc(state.profile?.full_name)} • <span class="uppercase text-blue-300">${esc(state.profile?.role)}</span></div>
+              </div>
+              <nav class="mt-4 space-y-1">
+                ${['dashboard','cases','suppliers','offers','tasks'].map(t => `
+                  <button onclick="state.tab='${t}';state.selectedCaseId=null;state.selectedSupplierId=null;render()" class="w-full text-left px-3 py-2 rounded-lg text-sm font-medium capitalize ${state.tab===t?'bg-blue-900 text-white':'text-slate-300 hover:bg-slate-800'}">${t}</button>
+                `).join('')}
+              </nav>
+            </div>
+            <button onclick="logout()" class="text-xs text-slate-400 hover:text-white text-left px-3 py-2">Sign Out</button>
+          </aside>
+
+          <header class="md:hidden bg-slate-900 text-white px-4 py-3 flex justify-between items-center no-print">
+            <div><span class="font-bold">SupplyFlow</span> <span class="ml-1 text-[10px] px-1.5 py-0.5 bg-blue-900 rounded uppercase">${esc(state.profile?.role)}</span></div>
+            <button onclick="logout()" class="text-xs text-slate-300">Exit</button>
+          </header>
+
+          <main class="flex-1 p-4 md:p-6 max-w-5xl w-full mx-auto">${content}</main>
+
+          <nav class="md:hidden fixed bottom-0 inset-x-0 bg-white border-t flex justify-around py-2 z-40 no-print">
+            ${['dashboard','cases','suppliers','offers','tasks'].map(t => `
+              <button onclick="state.tab='${t}';state.selectedCaseId=null;state.selectedSupplierId=null;render()" class="text-xs font-semibold capitalize ${state.tab===t?'text-blue-950':'text-slate-400'}">${t}</button>
+            `).join('')}
+          </nav>
+          ${modalHtml}
+        </div>`;
+    }
+
+    init();
+  </script>
+</body>
+</html>
